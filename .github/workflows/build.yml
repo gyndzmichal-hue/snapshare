@@ -1,0 +1,279 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Create project files
+        run: |
+          set -e
+          P="$RUNNER_TEMP/SnapShare"
+          mkdir -p "$P/app/src/main/java/pl/snapshare" "$P/app/src/main/res/xml"
+
+          cat > "$P/settings.gradle.kts" <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SnapShare"
+          include(":app")
+          EOF
+
+          cat > "$P/build.gradle.kts" <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > "$P/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > "$P/app/build.gradle.kts" <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "pl.snapshare"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "pl.snapshare"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.2")
+          }
+          EOF
+
+          cat > "$P/app/src/main/AndroidManifest.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="SnapShare"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="image/*" />
+                      </intent-filter>
+                  </activity>
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.files"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF
+
+          cat > "$P/app/src/main/res/xml/file_paths.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="snaps" path="snaps/" />
+          </paths>
+          EOF
+
+          cat > "$P/app/src/main/java/pl/snapshare/MainActivity.kt" <<'EOF'
+          package pl.snapshare
+
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.ImageDecoder
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.PickVisualMediaRequest
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.content.FileProvider
+          import java.io.File
+          import java.io.FileOutputStream
+          import kotlin.concurrent.thread
+          import kotlin.math.max
+
+          class MainActivity : ComponentActivity() {
+
+              private lateinit var status: TextView
+              private var openedViaShare = false
+
+              private val picker = registerForActivityResult(
+                  ActivityResultContracts.PickVisualMedia()
+              ) { uri ->
+                  if (uri != null) process(uri)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+
+                  val button = Button(this).apply {
+                      text = "Wybierz zdjęcie z galerii"
+                      setOnClickListener {
+                          picker.launch(
+                              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                          )
+                      }
+                  }
+                  status = TextView(this).apply {
+                      text = "Wybierz zdjęcie, a otworzy się w Snapchacie jako gotowy snap."
+                      gravity = Gravity.CENTER
+                      setPadding(0, pad, 0, 0)
+                  }
+
+                  setContentView(
+                      LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          gravity = Gravity.CENTER
+                          setPadding(pad, pad, pad, pad)
+                          addView(button)
+                          addView(status)
+                      }
+                  )
+
+                  if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("image/") == true) {
+                      val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+                          intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                      }
+                      if (uri != null) {
+                          openedViaShare = true
+                          process(uri)
+                      }
+                  }
+              }
+
+              private fun process(uri: Uri) {
+                  status.text = "Przygotowuję zdjęcie..."
+                  thread {
+                      try {
+                          val file = cleanCopy(uri)
+                          runOnUiThread { shareToSnapchat(file) }
+                      } catch (e: Exception) {
+                          runOnUiThread { status.text = "Nie udało się wczytać zdjęcia: ${e.message}" }
+                      }
+                  }
+              }
+
+              private fun cleanCopy(uri: Uri): File {
+                  val source = ImageDecoder.createSource(contentResolver, uri)
+                  val bitmap: Bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                      decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                      val maxSide = 2560
+                      val longest = max(info.size.width, info.size.height)
+                      if (longest > maxSide) {
+                          val scale = maxSide.toFloat() / longest
+                          decoder.setTargetSize(
+                              (info.size.width * scale).toInt(),
+                              (info.size.height * scale).toInt()
+                          )
+                      }
+                  }
+
+                  val dir = File(cacheDir, "snaps").apply { mkdirs() }
+                  dir.listFiles()?.forEach { it.delete() }
+
+                  val out = File(dir, "IMG_${System.currentTimeMillis()}.jpg")
+                  FileOutputStream(out).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                  bitmap.recycle()
+                  return out
+              }
+
+              private fun shareToSnapchat(file: File) {
+                  val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+                  val send = Intent(Intent.ACTION_SEND).apply {
+                      type = "image/jpeg"
+                      putExtra(Intent.EXTRA_STREAM, uri)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      setPackage("com.snapchat.android")
+                  }
+                  try {
+                      startActivity(send)
+                      status.text = "Gotowe. Snapchat otwarty ze zdjęciem."
+                      if (openedViaShare) finish()
+                  } catch (e: ActivityNotFoundException) {
+                      status.text = "Snapchat nie jest zainstalowany na tym telefonie."
+                  }
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+        working-directory: ${{ runner.temp }}/SnapShare
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnapShare-apk
+          path: ${{ runner.temp }}/SnapShare/app/build/outputs/apk/debug/app-debug.apk
